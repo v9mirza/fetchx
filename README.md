@@ -36,10 +36,11 @@ It shows a clean, high-contrast snapshot of your system the moment your terminal
    ├───────────────────────────────────────────────────┤
    │ CPU       │ Intel Core i5-8350U (8) @ 3.60 GHz    │
    │ GPU       │ Intel UHD Graphics 620                │
+   │ DISPLAY   │ 1920x1080                             │
    │ MEMORY    │ 4.31 GiB / 7.62 GiB  ━━━━──── 56%     │
    │ DISK      │ 50.7 GiB / 95.6 GiB  ━━━━──── 53%     │
    │ BATTERY   │ 100% (Full)          ━━━━━━━━         │
-   ╰─ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ────────────────── fetchx 0.3.0 ─╯
+   ╰─ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ───────────────────────────────╯
 ```
 
 ---

@@ -361,27 +361,116 @@ def _sysfs_pci_driver(slot):
         return "unknown"
 
 
+def _lookup_pci_ids(pairs):
+    """Resolve {(vendor_hex, device_hex)} via local pci.ids without spawning lspci."""
+    pci_ids_paths = (
+        "/usr/share/hwdata/pci.ids",
+        "/usr/share/misc/pci.ids",
+        "/usr/share/pci.ids",
+    )
+    data = None
+    for path in pci_ids_paths:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            break
+        except OSError:
+            continue
+    if data is None:
+        return {}
+
+    resolved = {}
+    for v_hex, d_hex in pairs:
+        v_token = f"\n{v_hex}  ".encode()
+        v_idx = data.find(v_token)
+        if v_idx == -1 and data.startswith(f"{v_hex}  ".encode()):
+            v_idx = 0
+        else:
+            v_idx = v_idx + 1 if v_idx != -1 else -1
+        if v_idx == -1:
+            continue
+
+        v_end = data.find(b"\n", v_idx)
+        vendor_line = data[v_idx : (v_end if v_end != -1 else len(data))].decode("utf-8", "ignore")
+        vendor_name = vendor_line.split("  ", 1)[1].strip() if "  " in vendor_line else ""
+
+        # Slice current vendor's section until the next top-level entry
+        block_start = v_end + 1 if v_end != -1 else len(data)
+        pos = block_start
+        block_end = len(data)
+        while pos < len(data):
+            nxt = data.find(b"\n", pos)
+            if nxt == -1:
+                nxt = len(data)
+            if pos < nxt and data[pos : pos + 1] not in (b"\t", b"#"):
+                block_end = pos
+                break
+            pos = nxt + 1
+
+        block = data[block_start:block_end]
+        d_token = f"\t{d_hex}  ".encode()
+        d_idx = -1
+        if block.startswith(d_token):
+            d_idx = 0
+        else:
+            hit = block.find(b"\n" + d_token)
+            if hit != -1:
+                d_idx = hit + 1
+        if d_idx != -1:
+            d_end = block.find(b"\n", d_idx)
+            dev_line = block[d_idx : (d_end if d_end != -1 else len(block))].decode("utf-8", "ignore")
+            dev_name = dev_line.split("  ", 1)[1].strip() if "  " in dev_line else ""
+            if vendor_name or dev_name:
+                resolved[(v_hex, d_hex)] = f"{vendor_name} {dev_name}".strip()
+    return resolved
+
+
+def _read_sysfs_hex(path):
+    try:
+        with open(path) as f:
+            val = f.read().strip().lower()
+        return val[2:] if val.startswith("0x") else val
+    except OSError:
+        return None
+
+
 def _parse_lspci_gpus(with_drivers=False):
     global _GPU_INFO_CACHE
     if _GPU_INFO_CACHE is None:
         results = []
         slots = _sysfs_gpu_slots()
         if slots is not None:
-            if shutil.which("lspci"):
-                for slot in slots:
-                    try:
-                        p = subprocess.run(
-                            ["lspci", "-s", slot],
-                            capture_output=True,
-                            text=True,
-                            timeout=2,
-                        )
-                        line = p.stdout.strip().splitlines()[0] if p.stdout.strip() else ""
-                        if ": " in line:
-                            dev_name = line.split(": ", 1)[1]
-                            results.append((_clean_gpu_name(dev_name), _sysfs_pci_driver(slot)))
-                    except Exception:
-                        continue
+            slot_ids = []
+            needed = set()
+            for slot in slots:
+                v_hex = _read_sysfs_hex(f"/sys/bus/pci/devices/{slot}/vendor")
+                d_hex = _read_sysfs_hex(f"/sys/bus/pci/devices/{slot}/device")
+                slot_ids.append((slot, v_hex, d_hex))
+                if v_hex and d_hex:
+                    needed.add((v_hex, d_hex))
+
+            id_map = _lookup_pci_ids(needed) if needed else {}
+            has_lspci = None
+            for slot, v_hex, d_hex in slot_ids:
+                raw_name = id_map.get((v_hex, d_hex)) if (v_hex and d_hex) else None
+                if not raw_name:
+                    if has_lspci is None:
+                        has_lspci = bool(shutil.which("lspci"))
+                    if has_lspci:
+                        try:
+                            p = subprocess.run(
+                                ["lspci", "-s", slot],
+                                capture_output=True,
+                                text=True,
+                                timeout=2,
+                            )
+                            line = p.stdout.strip().splitlines()[0] if p.stdout.strip() else ""
+                            if ": " in line:
+                                raw_name = line.split(": ", 1)[1]
+                        except Exception:
+                            raw_name = None
+                if raw_name:
+                    results.append((_clean_gpu_name(raw_name), _sysfs_pci_driver(slot)))
         elif shutil.which("lspci"):
             try:
                 p = subprocess.run(["lspci", "-k"], capture_output=True, text=True, timeout=2)
@@ -452,6 +541,26 @@ def packages():
                 fp_count += len(os.listdir(fp_dir))
         if fp_count:
             counts.append(f"{fp_count} (flatpak)")
+
+        if os.path.isdir("/snap"):
+            snap_names = [
+                d
+                for d in os.listdir("/snap")
+                if d not in ("bin", "README") and os.path.isdir(os.path.join("/snap", d))
+            ]
+            if snap_names:
+                counts.append(f"{len(snap_names)} (snap)")
+
+        seen_nix = set()
+        nix_count = 0
+        for nix_dir in ("/run/current-system/sw/bin", os.path.expanduser("~/.nix-profile/bin")):
+            if os.path.isdir(nix_dir):
+                real = os.path.realpath(nix_dir)
+                if real not in seen_nix:
+                    seen_nix.add(real)
+                    nix_count += len(os.listdir(nix_dir))
+        if nix_count:
+            counts.append(f"{nix_count} (nix)")
     except Exception:
         pass
     return ", ".join(counts) if counts else None
@@ -563,6 +672,101 @@ def disk_info():
         return pretty, raw
     except Exception:
         return None, None
+
+
+def displays():
+    """Return connected display resolutions from DRM sysfs."""
+    drm_dir = "/sys/class/drm"
+    if not os.path.isdir(drm_dir):
+        return None
+    res = []
+    try:
+        for entry in sorted(os.listdir(drm_dir)):
+            if "-" not in entry:
+                continue
+            status_path = os.path.join(drm_dir, entry, "status")
+            modes_path = os.path.join(drm_dir, entry, "modes")
+            try:
+                with open(status_path) as f:
+                    if f.read().strip() != "connected":
+                        continue
+                with open(modes_path) as f:
+                    mode = f.readline().strip()
+                if mode:
+                    res.append(mode)
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return ", ".join(res) if res else None
+
+
+def swap_info():
+    """Return formatted swap usage if swap is enabled."""
+    try:
+        mem = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith(("SwapTotal:", "SwapFree:")):
+                    k, v = line.split(":", 1)
+                    mem[k] = int(v.strip().split()[0])
+        total_kb = mem.get("SwapTotal", 0)
+        if total_kb <= 0:
+            return None
+        used_kb = max(0, total_kb - mem.get("SwapFree", 0))
+        used_gib = used_kb / (1024 * 1024)
+        total_gib = total_kb / (1024 * 1024)
+        pct = int((used_kb / total_kb) * 100)
+        return f"{used_gib:.2f} GiB / {total_gib:.2f} GiB  {usage_bar(pct)} {percent_color(pct)}"
+    except Exception:
+        return None
+
+
+def cpu_temp():
+    """Return CPU package/core temperature in Celsius from thermal sysfs."""
+    base = "/sys/class/thermal"
+    if not os.path.isdir(base):
+        return None
+    preferred = ("x86_pkg_temp", "k10temp", "zenpower", "coretemp", "tctl", "cpu")
+    best_pref = None
+    fallback = None
+    try:
+        for entry in sorted(os.listdir(base)):
+            if not entry.startswith("thermal_zone"):
+                continue
+            try:
+                with open(os.path.join(base, entry, "type")) as f:
+                    ztype = f.read().strip().lower()
+                with open(os.path.join(base, entry, "temp")) as f:
+                    milli = int(f.read().strip())
+                if not (1000 <= milli <= 150000):
+                    continue
+                if any(p in ztype for p in preferred):
+                    best_pref = milli
+                    break
+                if fallback is None:
+                    fallback = milli
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        return None
+
+    val = best_pref if best_pref is not None else fallback
+    if val is None:
+        return None
+    c_val = val / 1000.0
+    if OPTS["no_color"]:
+        return f"{c_val:.1f}°C"
+    tone = "bgreen" if c_val < 65 else ("byellow" if c_val < 85 else "bred")
+    return f"{c(tone)}{c_val:.1f}°C{c('reset')}"
+
+
+def load_avg():
+    try:
+        l1, l5, l15 = os.getloadavg()
+        return f"{l1:.2f}, {l5:.2f}, {l15:.2f}"
+    except (OSError, AttributeError):
+        return None
 
 
 def battery_info():
@@ -716,6 +920,10 @@ def collect_default_rows():
     for i, g in enumerate(gpus(), 1):
         hw_rows.append(("GPU" if i == 1 else f"GPU {i}", g))
 
+    disp = displays()
+    if disp:
+        hw_rows.append(("DISPLAY", disp))
+
     mem_pretty, _ = memory_info()
     hw_rows.append(("MEMORY", mem_pretty))
 
@@ -777,6 +985,15 @@ def collect_full_rows():
         extra.append(("ENV", env))
     for i, g in enumerate(gpus_full(), 1):
         extra.append(("DRIVER" if i == 1 else f"DRIVER {i}", g))
+    swp = swap_info()
+    if swp:
+        extra.append(("SWAP", swp))
+    temp = cpu_temp()
+    if temp:
+        extra.append(("CPU TEMP", temp))
+    load = load_avg()
+    if load:
+        extra.append(("LOAD", load))
 
     lines.append(SECTION_DIVIDER)
     lines.extend(format_row(k, v) for k, v in extra)
@@ -813,11 +1030,10 @@ def render_layout(logo_lines, info_lines):
     header_right = f" {c('gray')}{up_txt}{c('reset')} "
 
     bar = palette_bar()
-    ver_txt = f" {c('gray')}fetchx {VERSION}{c('reset')} "
     footer_left = f" {bar} " if bar else ""
 
     content_max = max((visible_len(l) for l in info_lines if l != SECTION_DIVIDER), default=36)
-    min_border = max(49, visible_len(header_left) + visible_len(header_right) + 2, visible_len(footer_left) + visible_len(ver_txt) + 2)
+    min_border = max(49, visible_len(header_left) + visible_len(header_right) + 2, visible_len(footer_left) + 2)
     inner_w = max(min_border, content_max + 2)
 
     # Bordered card when terminal is wide enough; clean borderless fallback on narrow terminals
@@ -832,7 +1048,7 @@ def render_layout(logo_lines, info_lines):
                 trimmed = truncate_visible(line, inner_w)
                 pad = " " * max(0, inner_w - visible_len(trimmed))
                 output.append(f"{indent}{g}│{r} {trimmed}{pad} {g}│{r}")
-        output.append(f"{indent}{_card_border(footer_left, ver_txt, inner_w, '╰─', '─╯')}")
+        output.append(f"{indent}{_card_border(footer_left, '', inner_w, '╰─', '─╯')}")
         return "\n".join(output)
 
     max_w = max(20, term_width - len(indent) - 1)
@@ -864,6 +1080,7 @@ def show_json():
         "desktop": desktop(),
         "cpu": cpu(),
         "gpus": gpus(),
+        "display": displays(),
         "memory": mem_raw,
         "disk": dsk_raw,
         "battery": bat_raw,
