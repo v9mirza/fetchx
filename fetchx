@@ -1,98 +1,302 @@
 #!/usr/bin/env python3
 
+import json
 import os
-import sys
 import platform
+import re
 import shutil
 import socket
 import subprocess
-import json
+import sys
 
-# ================= FLAGS =================
+VERSION = "0.3.0"
 
-ARGS = sys.argv[1:]
-FULL = "--full" in ARGS
-NETWORK = "--network" in ARGS
-JSON_OUTPUT = "--json" in ARGS
-COMPACT = "--compact" in ARGS
-HELP = "--help" in ARGS or "-h" in ARGS
-VERSION_FLAG = "--version" in ARGS
+# ================= CLI FLAGS =================
 
-VERSION = "0.1.0"
 
-# ================= ASCII LOGO =================
+def parse_args(argv):
+    opts = {
+        "full": False,
+        "network": False,
+        "json": False,
+        "compact": False,
+        "help": False,
+        "version": False,
+        "no_logo": False,
+        "no_color": bool(os.environ.get("NO_COLOR")),
+    }
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            opts["help"] = True
+        elif arg in ("-v", "--version"):
+            opts["version"] = True
+        elif arg == "--full":
+            opts["full"] = True
+        elif arg == "--network":
+            opts["network"] = True
+        elif arg == "--json":
+            opts["json"] = True
+        elif arg == "--compact":
+            opts["compact"] = True
+        elif arg == "--no-logo":
+            opts["no_logo"] = True
+        elif arg == "--no-color":
+            opts["no_color"] = True
+    return opts
 
-ASCII_LOGO = r"""
-   ███████╗███████╗████████╗ ██████╗██╗  ██╗██╗  ██╗
-   ██╔════╝██╔════╝╚══██╔══╝██╔════╝██║  ██║╚██╗██╔╝
-   █████╗  █████╗     ██║   ██║     ███████║ ╚███╔╝
-   ██╔══╝  ██╔══╝     ██║   ██║     ██╔══██║ ██╔██╗
-   ██║     ███████╗   ██║   ╚██████╗██║  ██║██╔╝ ██╗
-   ╚═╝     ╚══════╝   ╚═╝    ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝
-"""
 
-# ================= HELP / VERSION =================
+OPTS = parse_args(sys.argv[1:])
 
-if HELP:
-    print(
-        "fetchx — system snapshot tool\n\n"
-        "Usage:\n"
-        "  fetchx\n"
-        "  fetchx --network\n"
-        "  fetchx --full\n"
-        "  fetchx --json\n"
-        "  fetchx --compact\n"
-        "  fetchx --help\n"
-        "  fetchx --version"
-    )
-    sys.exit(0)
+# ================= ANSI & COLOR HELPERS =================
 
-if VERSION_FLAG:
-    print(f"fetchx {VERSION}")
-    sys.exit(0)
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
-# ================= HELPERS =================
+ANSI = {
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "gray": "\033[90m",
+    "bred": "\033[91m",
+    "bgreen": "\033[92m",
+    "yellow": "\033[33m",
+    "byellow": "\033[93m",
+    "bblue": "\033[94m",
+    "bmagenta": "\033[95m",
+    "bcyan": "\033[96m",
+    "bwhite": "\033[97m",
+}
+
+
+def c(code):
+    if OPTS["no_color"]:
+        return ""
+    return ANSI.get(code, "")
+
+
+def visible_len(text):
+    return len(ANSI_RE.sub("", text))
+
+
+def truncate_visible(text, max_width):
+    if max_width <= 0:
+        return ""
+    if visible_len(text) <= max_width:
+        return text
+    if max_width <= 1:
+        return "…"
+    out = []
+    vis = 0
+    i = 0
+    limit = max_width - 1
+    while i < len(text) and vis < limit:
+        if text[i] == "\033":
+            m = ANSI_RE.match(text, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        out.append(text[i])
+        vis += 1
+        i += 1
+    if not OPTS["no_color"]:
+        out.append(ANSI["reset"])
+    out.append("…")
+    return "".join(out)
+
+
+def percent_tone(pct, invert=False):
+    if invert:
+        return "bgreen" if pct >= 50 else ("byellow" if pct >= 20 else "bred")
+    return "bgreen" if pct < 60 else ("byellow" if pct < 85 else "bred")
+
+
+def percent_color(pct, invert=False):
+    """Color a percentage based on usage (or remaining capacity when invert=True)."""
+    if OPTS["no_color"]:
+        return f"{pct}%"
+    return f"{c(percent_tone(pct, invert=invert))}{pct}%{c('reset')}"
+
+
+def usage_bar(pct, width=8, invert=False):
+    """Render a compact horizontal usage bar."""
+    pct = max(0, min(100, pct))
+    filled = round((pct / 100) * width)
+    empty = width - filled
+    if OPTS["no_color"]:
+        return ("#" * filled) + ("-" * empty)
+    tone = percent_tone(pct, invert=invert)
+    return f"{c(tone)}{'━' * filled}{c('gray')}{'─' * empty}{c('reset')}"
+
+
+# ================= SIGNATURE LOGO =================
+
+LOGO_ROWS = [
+    [("bcyan", "   ███████╗███████╗████████╗ ██████╗██╗  ██╗"), ("yellow", "██╗  ██╗")],
+    [("bcyan", "   ██╔════╝██╔════╝╚══██╔══╝██╔════╝██║  ██║"), ("yellow", "╚██╗██╔╝")],
+    [("bcyan", "   █████╗  █████╗     ██║   ██║     ███████║"), ("yellow", " ╚███╔╝ ")],
+    [("bcyan", "   ██╔══╝  ██╔══╝     ██║   ██║     ██╔══██║"), ("yellow", " ██╔██╗ ")],
+    [("bcyan", "   ██║     ███████╗   ██║   ╚██████╗██║  ██║"), ("yellow", "██╔╝ ██╗")],
+    [("bcyan", "   ╚═╝     ╚══════╝   ╚═╝    ╚═════╝╚═╝  ╚═╝"), ("yellow", "╚═╝  ╚═╝")],
+]
+
+
+def render_logo():
+    r = c("reset")
+    return ["".join(f"{c(tone)}{part}" for tone, part in row) + r for row in LOGO_ROWS]
+
+
+# ================= SYSTEM HELPERS =================
+
+_OS_RELEASE_CACHE = None
+
+
+def read_os_release():
+    global _OS_RELEASE_CACHE
+    if _OS_RELEASE_CACHE is not None:
+        return _OS_RELEASE_CACHE
+    data = {}
+    for path in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip().strip('"').strip("'")
+            break
+        except OSError:
+            continue
+    _OS_RELEASE_CACHE = data
+    return data
+
 
 def os_name():
-    try:
-        with open("/etc/os-release") as f:
-            for line in f:
-                if line.startswith("PRETTY_NAME"):
-                    return line.split("=", 1)[1].strip().strip('"')
-    except Exception:
-        pass
-    return platform.system()
+    osr = read_os_release()
+    pretty = osr.get("PRETTY_NAME") or osr.get("NAME") or platform.system()
+    arch = platform.machine()
+    return f"{pretty} {arch}" if arch and arch not in pretty else pretty
+
+
+def host_model():
+    """Return human-friendly hardware model, falling back to hostname."""
+    ignored = {
+        "",
+        "none",
+        "default string",
+        "system product name",
+        "to be filled by o.e.m.",
+        "not specified",
+    }
+    dmi = "/sys/devices/virtual/dmi/id"
+
+    def _read_dmi(field):
+        try:
+            with open(os.path.join(dmi, field), encoding="utf-8", errors="ignore") as f:
+                val = f.read().strip()
+                return "" if val.lower() in ignored else val
+        except OSError:
+            return ""
+
+    vendor = _read_dmi("sys_vendor")
+    name = _read_dmi("product_name")
+    ver = _read_dmi("product_version")
+    if "lenovo" in vendor.lower() and ver:
+        return ver
+    if name:
+        if ver and ver not in name and len(ver) > 2 and not ver[0].isdigit():
+            return f"{name} ({ver})"
+        return name
+    return platform.node()
+
 
 def uptime():
     try:
         with open("/proc/uptime") as f:
-            s = float(f.readline().split()[0])
-        return f"{int(s//3600)}h {int((s%3600)//60)}m"
+            total = int(float(f.readline().split()[0]))
+        days, rem = divmod(total, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins = rem // 60
+        parts = []
+        if days:
+            parts.append(f"{days}d")
+        if hours:
+            parts.append(f"{hours}h")
+        if mins or not parts:
+            parts.append(f"{mins}m" if (days or hours) else f"{mins} mins")
+        return " ".join(parts)
     except Exception:
         return "unknown"
 
-def memory():
+
+def memory_info():
+    """Return (formatted_str, raw_str_for_json)."""
     try:
         mem = {}
         with open("/proc/meminfo") as f:
             for line in f:
-                k, v = line.split(":")
-                mem[k] = int(v.strip().split()[0])
-        used = (mem["MemTotal"] - mem["MemAvailable"]) // 1024
-        total = mem["MemTotal"] // 1024
-        return f"{used}MB / {total}MB"
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    mem[k] = int(v.strip().split()[0])
+        total_kb = mem["MemTotal"]
+        avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
+        used_kb = max(0, total_kb - avail_kb)
+        used_gib = used_kb / (1024 * 1024)
+        total_gib = total_kb / (1024 * 1024)
+        pct = int((used_kb / total_kb) * 100) if total_kb else 0
+        pretty = f"{used_gib:.2f} GiB / {total_gib:.2f} GiB  {usage_bar(pct)} {percent_color(pct)}"
+        raw = f"{used_kb // 1024}MB / {total_kb // 1024}MB"
+        return pretty, raw
     except Exception:
-        return "unknown"
+        return "unknown", "unknown"
+
 
 def cpu():
+    model = None
+    mhz = None
     try:
         with open("/proc/cpuinfo") as f:
             for line in f:
-                if "model name" in line:
-                    return line.split(":", 1)[1].strip()
-    except Exception:
+                if model is None and (line.startswith("model name") or line.startswith("Hardware")):
+                    model = line.split(":", 1)[1].strip()
+                elif mhz is None and line.startswith("cpu MHz"):
+                    try:
+                        mhz = float(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        pass
+                if model and mhz:
+                    break
+    except OSError:
         pass
-    return "unknown"
+
+    if not model:
+        return "unknown"
+
+    clean = re.sub(r"\(R\)|\(TM\)|\(tm\)", "", model)
+    clean = re.sub(r"\bCPU\b", "", clean)
+    clean = re.sub(r"\s*@\s*[0-9.]+\s*[GM]Hz", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\s+", " ", clean).strip()
+
+    ghz = None
+    for path in (
+        "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq",
+    ):
+        try:
+            with open(path) as f:
+                ghz = int(f.read().strip()) / 1_000_000.0
+                break
+        except (OSError, ValueError):
+            continue
+    if ghz is None and mhz:
+        ghz = mhz / 1000.0
+
+    threads = os.cpu_count()
+    suffix = f" ({threads})" if threads else ""
+    if ghz:
+        suffix += f" @ {ghz:.2f} GHz"
+    return f"{clean}{suffix}"
+
 
 def cpu_cores():
     try:
@@ -102,68 +306,156 @@ def cpu_cores():
             for line in f:
                 if line.startswith("core id"):
                     cores.add(line.strip())
-                if line.startswith("processor"):
+                elif line.startswith("processor"):
                     threads += 1
-        return f"{len(cores)} cores / {threads} threads"
-    except Exception:
+        if cores:
+            return f"{len(cores)} cores / {threads} threads"
+        return f"{threads} threads" if threads else None
+    except OSError:
         return None
+
+
+def _clean_gpu_name(raw_name):
+    name = re.sub(r"\s*\(rev [0-9a-fA-F]+\)\s*$", "", raw_name).strip()
+    bracket = re.search(r"\[([^\]]+)\]", name)
+    if name.startswith("Intel Corporation") and bracket:
+        return f"Intel {bracket.group(1)}"
+    if "NVIDIA" in name and bracket:
+        return f"NVIDIA {bracket.group(1)}"
+    if ("AMD" in name or "ATI" in name) and "[" in name:
+        for b in reversed(re.findall(r"\[([^\]]+)\]", name)):
+            if "AMD/ATI" not in b:
+                return f"AMD {b}"
+    return name
+
+
+_GPU_INFO_CACHE = None
+
+
+def _sysfs_gpu_slots():
+    """Find PCI slots for display/VGA/3D controllers via sysfs without scanning all devices."""
+    pci_dir = "/sys/bus/pci/devices"
+    if not os.path.isdir(pci_dir):
+        return None
+    slots = []
+    try:
+        for slot in sorted(os.listdir(pci_dir)):
+            class_file = os.path.join(pci_dir, slot, "class")
+            try:
+                with open(class_file) as f:
+                    cls = f.read().strip().lower()
+                if cls.startswith("0x03"):
+                    slots.append(slot)
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return slots
+
+
+def _sysfs_pci_driver(slot):
+    driver_link = f"/sys/bus/pci/devices/{slot}/driver"
+    try:
+        return os.path.basename(os.readlink(driver_link))
+    except OSError:
+        return "unknown"
+
+
+def _parse_lspci_gpus(with_drivers=False):
+    global _GPU_INFO_CACHE
+    if _GPU_INFO_CACHE is None:
+        results = []
+        slots = _sysfs_gpu_slots()
+        if slots is not None:
+            if shutil.which("lspci"):
+                for slot in slots:
+                    try:
+                        p = subprocess.run(
+                            ["lspci", "-s", slot],
+                            capture_output=True,
+                            text=True,
+                            timeout=2,
+                        )
+                        line = p.stdout.strip().splitlines()[0] if p.stdout.strip() else ""
+                        if ": " in line:
+                            dev_name = line.split(": ", 1)[1]
+                            results.append((_clean_gpu_name(dev_name), _sysfs_pci_driver(slot)))
+                    except Exception:
+                        continue
+        elif shutil.which("lspci"):
+            try:
+                p = subprocess.run(["lspci", "-k"], capture_output=True, text=True, timeout=2)
+                if p.returncode == 0:
+                    gpu_classes = ("VGA compatible controller", "3D controller", "Display controller")
+                    blocks = []
+                    for line in p.stdout.splitlines():
+                        if not line.strip():
+                            continue
+                        if not line[0].isspace():
+                            blocks.append([line])
+                        elif blocks:
+                            blocks[-1].append(line)
+                    for lines in blocks:
+                        header = lines[0]
+                        if " " not in header or ": " not in header:
+                            continue
+                        pci_class, dev_name = header.split(" ", 1)[1].split(": ", 1)
+                        if not any(pci_class.startswith(cls) for cls in gpu_classes):
+                            continue
+                        driver = "unknown"
+                        for l in lines[1:]:
+                            if "Kernel driver in use:" in l:
+                                driver = l.split(": ", 1)[1].strip()
+                                break
+                        results.append((_clean_gpu_name(dev_name), driver))
+            except Exception:
+                pass
+        _GPU_INFO_CACHE = results
+
+    if with_drivers:
+        return [f"{name} ({drv})" for name, drv in _GPU_INFO_CACHE]
+    return [name for name, _ in _GPU_INFO_CACHE]
+
 
 def gpus():
-    try:
-        p = subprocess.run("lspci | grep -Ei 'vga|3d|display'", shell=True, capture_output=True, text=True)
-        out = p.stdout.strip()
-        return [l.split(": ", 1)[1] for l in out.splitlines()] if out else []
-    except Exception:
-        return []
+    return _parse_lspci_gpus(with_drivers=False)
+
 
 def gpus_full():
-    try:
-        p = subprocess.run("lspci -k | grep -EA3 'vga|3d|display'", shell=True, capture_output=True, text=True)
-        out = p.stdout.strip()
-        g = []
-        for block in out.split("\n\n"):
-            lines = block.splitlines()
-            if not lines: continue
-            name = lines[0].split(": ", 1)[1]
-            driver = "unknown"
-            for l in lines:
-                if "Kernel driver in use" in l:
-                    driver = l.split(": ", 1)[1]
-            g.append(f"{name} ({driver})")
-        return g
-    except Exception:
-        return []
+    return _parse_lspci_gpus(with_drivers=True)
+
 
 def packages():
+    counts = []
     try:
-        # Fast path: Arch Linux
         if os.path.exists("/var/lib/pacman/local"):
-             return str(len(os.listdir("/var/lib/pacman/local")) - 1) # -1 for ALPM_DB_VERSION
+            n = max(0, len(os.listdir("/var/lib/pacman/local")) - 1)
+            counts.append(f"{n} (pacman)")
+        elif os.path.exists("/var/lib/dpkg/status"):
+            with open("/var/lib/dpkg/status", "rb") as f:
+                n = f.read().count(b"Status: install ok installed")
+            counts.append(f"{n} (dpkg)")
+        elif os.path.exists("/lib/apk/db/installed"):
+            with open("/lib/apk/db/installed", "rb") as f:
+                n = f.read().count(b"\nP:")
+            counts.append(f"{n} (apk)")
+        elif shutil.which("rpm"):
+            out = subprocess.check_output(["rpm", "-qa"], text=True, timeout=3)
+            counts.append(f"{len(out.splitlines())} (rpm)")
+        elif shutil.which("xbps-query"):
+            out = subprocess.check_output(["xbps-query", "-l"], text=True, timeout=3)
+            counts.append(f"{len(out.splitlines())} (xbps)")
 
-        # Fast path: Debian/Ubuntu
-        if os.path.exists("/var/lib/dpkg/status"):
-             with open("/var/lib/dpkg/status", "rb") as f:
-                 # Count occurrences of "Status: install ok installed"
-                 return str(f.read().count(b"Status: install ok installed"))
-        
-        # Fallback to slower commands if paths don't exist
-        if shutil.which("rpm"):
-            return subprocess.check_output("rpm -qa | wc -l", shell=True, text=True).strip()
+        fp_count = 0
+        for fp_dir in ("/var/lib/flatpak/app", os.path.expanduser("~/.local/share/flatpak/app")):
+            if os.path.isdir(fp_dir):
+                fp_count += len(os.listdir(fp_dir))
+        if fp_count:
+            counts.append(f"{fp_count} (flatpak)")
     except Exception:
         pass
-    return None
+    return ", ".join(counts) if counts else None
 
-def desktop():
-    return os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "tty"
-
-def terminal():
-    return os.environ.get("TERM_PROGRAM") or os.environ.get("TERM") or "unknown"
-
-def init_system():
-    try:
-        return open("/proc/1/comm").read().strip()
-    except Exception:
-        return None
 
 def session_type():
     if os.environ.get("WAYLAND_DISPLAY"):
@@ -172,19 +464,165 @@ def session_type():
         return "X11"
     return None
 
+
+def desktop():
+    de = os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "tty"
+    if ":" in de:
+        de = de.split(":")[-1]
+    sess = session_type()
+    if sess and de != "tty" and sess.lower() not in de.lower():
+        return f"{de} ({sess})"
+    return de
+
+
+def terminal():
+    if os.environ.get("GHOSTTY_RESOURCES_DIR"):
+        return "ghostty"
+    if os.environ.get("KITTY_WINDOW_ID"):
+        return "kitty"
+    if os.environ.get("ALACRITTY_SOCKET") or os.environ.get("ALACRITTY_LOG"):
+        return "alacritty"
+    if os.environ.get("WEZTERM_EXECUTABLE"):
+        return "wezterm"
+
+    term_prog = os.environ.get("TERM_PROGRAM")
+    if term_prog:
+        ver = os.environ.get("TERM_PROGRAM_VERSION")
+        return f"{term_prog} {ver}".strip() if ver else term_prog
+
+    known = {
+        "ghostty": "ghostty",
+        "kitty": "kitty",
+        "alacritty": "alacritty",
+        "wezterm-gui": "wezterm",
+        "wezterm": "wezterm",
+        "foot": "foot",
+        "konsole": "konsole",
+        "gnome-terminal-server": "gnome-terminal",
+        "xfce4-terminal": "xfce4-terminal",
+        "tilix": "tilix",
+        "terminator": "terminator",
+        "rio": "rio",
+        "contour": "contour",
+        "st": "st",
+        "urxvt": "urxvt",
+        "warp-terminal": "warp",
+    }
+    pid = os.getppid()
+    for _ in range(10):
+        if pid <= 1:
+            break
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="ignore") as f:
+                comm = f.read().strip()
+            if comm in known:
+                return known[comm]
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="ignore") as f:
+                stat = f.read()
+            rparen = stat.rfind(")")
+            if rparen != -1:
+                pid = int(stat[rparen + 2 :].split()[1])
+            else:
+                break
+        except (OSError, ValueError, IndexError):
+            break
+
+    term = os.environ.get("TERM", "unknown")
+    return term[6:] if term.startswith("xterm-") else term
+
+
+def shell_name():
+    sh = os.environ.get("SHELL")
+    return os.path.basename(sh) if sh else "unknown"
+
+
+def init_system():
+    try:
+        with open("/proc/1/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
 def wsl():
     try:
-        return "WSL" if "microsoft" in open("/proc/version").read().lower() else None
-    except Exception:
+        with open("/proc/version") as f:
+            return "WSL" if "microsoft" in f.read().lower() else None
+    except OSError:
         return None
+
+
+def disk_info():
+    try:
+        du = shutil.disk_usage("/")
+        used_gib = du.used / (1024**3)
+        total_gib = du.total / (1024**3)
+        pct = int((du.used / du.total) * 100) if du.total else 0
+        pretty = f"{used_gib:.1f} GiB / {total_gib:.1f} GiB  {usage_bar(pct)} {percent_color(pct)}"
+        raw = f"{du.used // (1024**3)}GB / {du.total // (1024**3)}GB ({pct}%)"
+        return pretty, raw
+    except Exception:
+        return None, None
+
+
+def battery_info():
+    try:
+        bat_path = "/sys/class/power_supply"
+        for d in sorted(os.listdir(bat_path)):
+            if d.startswith("BAT"):
+                with open(os.path.join(bat_path, d, "capacity")) as f:
+                    cap = int(f.read().strip())
+                with open(os.path.join(bat_path, d, "status")) as f:
+                    stat = f.read().strip()
+                pretty = f"{percent_color(cap, invert=True)} ({stat})  {usage_bar(cap, invert=True)}"
+                raw = f"{cap}% ({stat})"
+                return pretty, raw
+    except Exception:
+        pass
+    return None, None
+
 
 # ---------- Network helpers ----------
 
-def interface():
+_ROUTE_CACHE = None
+
+
+def _default_route():
+    """Return (interface, gateway) from /proc/net/route with ip-route fallback."""
+    global _ROUTE_CACHE
+    if _ROUTE_CACHE is not None:
+        return _ROUTE_CACHE
+    iface, gw = None, None
     try:
-        return subprocess.check_output("ip route | awk '/default/ {print $5}'", shell=True, text=True).strip()
+        with open("/proc/net/route") as f:
+            next(f, None)
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] == "00000000":
+                    iface = fields[0]
+                    gw_int = int(fields[2], 16)
+                    if gw_int:
+                        gw = socket.inet_ntoa(gw_int.to_bytes(4, sys.byteorder))
+                    break
     except Exception:
-        return None
+        pass
+    if iface is None:
+        try:
+            out = subprocess.check_output(["ip", "route", "show", "default"], text=True, timeout=2)
+            parts = out.split()
+            if "dev" in parts:
+                iface = parts[parts.index("dev") + 1]
+            if "via" in parts:
+                gw = parts[parts.index("via") + 1]
+        except Exception:
+            pass
+    _ROUTE_CACHE = (iface, gw)
+    return _ROUTE_CACHE
+
+
+def interface():
+    return _default_route()[0]
+
 
 def local_ip():
     try:
@@ -196,120 +634,245 @@ def local_ip():
     except Exception:
         return None
 
+
 def gateway():
-    try:
-        return subprocess.check_output("ip route | awk '/default/ {print $3}'", shell=True, text=True).strip()
-    except Exception:
-        return None
+    return _default_route()[1]
+
 
 def mac_address(iface):
     try:
-        return open(f"/sys/class/net/{iface}/address").read().strip()
-    except Exception:
+        with open(f"/sys/class/net/{iface}/address") as f:
+            return f.read().strip()
+    except OSError:
         return None
+
 
 def link_state(iface):
     try:
-        return open(f"/sys/class/net/{iface}/operstate").read().strip()
-    except Exception:
+        with open(f"/sys/class/net/{iface}/operstate") as f:
+            return f.read().strip()
+    except OSError:
         return None
+
 
 def dns_servers():
     try:
-        return ", ".join(
-            l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver")
-        )
-    except Exception:
+        with open("/etc/resolv.conf") as f:
+            servers = [l.split()[1] for l in f if l.startswith("nameserver")]
+        return ", ".join(servers) if servers else None
+    except OSError:
         return None
+
 
 def external_ip():
     try:
-        return subprocess.run(["curl", "-fsSL", "https://api.ipify.org"], capture_output=True, text=True).stdout.strip()
+        p = subprocess.run(
+            ["curl", "-fsSL", "--max-time", "2", "https://api.ipify.org"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return p.stdout.strip() or None
     except Exception:
         return None
 
-def row(label, value):
-    return f"\033[36m{label:<12}\033[0m {value}"
 
-def disk_usage():
-    try:
-        du = shutil.disk_usage("/")
-        used_gb = du.used // (1024**3)
-        total_gb = du.total // (1024**3)
-        percent = int((du.used / du.total) * 100)
-        return f"{used_gb}GB / {total_gb}GB ({percent}%)"
-    except Exception:
+# ================= RENDERING =================
+
+SECTION_DIVIDER = "__DIVIDER__"
+
+
+def format_row(label, value, label_width=9):
+    sep = f"{c('gray')}│{c('reset')}"
+    return f"{c('bold')}{c('bcyan')}{label:<{label_width}}{c('reset')} {sep} {value}"
+
+
+def palette_bar():
+    if OPTS["no_color"]:
         return None
+    dots = [
+        f"{c(code)}◆{c('reset')}"
+        for code in ("gray", "bwhite", "bcyan", "bmagenta", "bblue", "byellow", "bgreen", "bred")
+    ]
+    return " ".join(dots)
 
-def battery():
-    try:
-        # Simple check for /sys/class/power_supply/BAT*
-        bat_path = "/sys/class/power_supply"
-        for d in os.listdir(bat_path):
-            if d.startswith("BAT"):
-                cap_file = os.path.join(bat_path, d, "capacity")
-                stat_file = os.path.join(bat_path, d, "status")
-                with open(cap_file) as f:
-                    cap = int(f.read().strip())
-                with open(stat_file) as f:
-                    stat = f.read().strip()
-                return f"{cap}% ({stat})"
-    except Exception:
-        pass
-    return None
+
+def collect_default_rows():
+    env_rows = [
+        ("OS", os_name()),
+        ("KERNEL", f"Linux {platform.release()}" if platform.system() == "Linux" else platform.release()),
+        ("HOST", host_model()),
+    ]
+    pkgs = packages()
+    if pkgs:
+        env_rows.append(("PACKAGES", pkgs))
+    env_rows.extend([
+        ("DE / WM", desktop()),
+        ("SHELL", shell_name()),
+        ("TERMINAL", terminal()),
+    ])
+
+    hw_rows = [("CPU", cpu())]
+    for i, g in enumerate(gpus(), 1):
+        hw_rows.append(("GPU" if i == 1 else f"GPU {i}", g))
+
+    mem_pretty, _ = memory_info()
+    hw_rows.append(("MEMORY", mem_pretty))
+
+    dsk_pretty, _ = disk_info()
+    if dsk_pretty:
+        hw_rows.append(("DISK", dsk_pretty))
+
+    bat_pretty, _ = battery_info()
+    if bat_pretty:
+        hw_rows.append(("BATTERY", bat_pretty))
+
+    lines = [format_row(k, v) for k, v in env_rows]
+    lines.append(SECTION_DIVIDER)
+    lines.extend(format_row(k, v) for k, v in hw_rows)
+    return lines
+
+
+def collect_network_rows(include_public=True):
+    rows = []
+    iface = interface()
+    rows.append(("INTERFACE", iface or "unknown"))
+    if iface:
+        mac = mac_address(iface)
+        if mac:
+            rows.append(("MAC", mac))
+        link = link_state(iface)
+        if link:
+            rows.append(("LINK", link))
+    lip = local_ip()
+    if lip:
+        rows.append(("LOCAL IP", lip))
+    gw = gateway()
+    if gw:
+        rows.append(("GATEWAY", gw))
+    dns = dns_servers()
+    if dns:
+        rows.append(("DNS", dns))
+    if include_public:
+        eip = external_ip()
+        if eip:
+            rows.append(("PUBLIC IP", eip))
+    return [format_row(k, v) for k, v in rows]
+
+
+def collect_full_rows():
+    lines = collect_default_rows()
+    extra = [("ARCH", platform.machine())]
+    init = init_system()
+    if init:
+        extra.append(("INIT", init))
+    cores = cpu_cores()
+    if cores:
+        extra.append(("CORES", cores))
+    sess = session_type()
+    if sess:
+        extra.append(("SESSION", sess))
+    env = wsl()
+    if env:
+        extra.append(("ENV", env))
+    for i, g in enumerate(gpus_full(), 1):
+        extra.append(("DRIVER" if i == 1 else f"DRIVER {i}", g))
+
+    lines.append(SECTION_DIVIDER)
+    lines.extend(format_row(k, v) for k, v in extra)
+    lines.append(SECTION_DIVIDER)
+    lines.extend(collect_network_rows(include_public=False))
+    return lines
+
+
+def _card_border(left_text, right_text, inner_width, left_cap, right_cap):
+    g = c("gray")
+    r = c("reset")
+    lw = visible_len(left_text)
+    rw = visible_len(right_text)
+    fill = inner_width - lw - rw
+    if fill < 1:
+        fill = 1
+    return f"{g}{left_cap}{r}{left_text}{g}{'─' * fill}{r}{right_text}{g}{right_cap}{r}"
+
+
+def render_layout(logo_lines, info_lines):
+    term_width = shutil.get_terminal_size(fallback=(100, 24)).columns
+    indent = "   "
+    output = []
+
+    if logo_lines:
+        for line in logo_lines:
+            output.append(truncate_visible(line, term_width - 1))
+        output.append("")
+
+    user = os.environ.get("USER", "unknown")
+    host = platform.node() or "localhost"
+    up_txt = f"up {uptime()}"
+    header_left = f" {c('yellow')}❖{c('reset')} {c('bold')}{c('bcyan')}{user}{c('gray')}@{c('bcyan')}{host}{c('reset')} "
+    header_right = f" {c('gray')}{up_txt}{c('reset')} "
+
+    bar = palette_bar()
+    ver_txt = f" {c('gray')}fetchx {VERSION}{c('reset')} "
+    footer_left = f" {bar} " if bar else ""
+
+    content_max = max((visible_len(l) for l in info_lines if l != SECTION_DIVIDER), default=36)
+    min_border = max(49, visible_len(header_left) + visible_len(header_right) + 2, visible_len(footer_left) + visible_len(ver_txt) + 2)
+    inner_w = max(min_border, content_max + 2)
+
+    # Bordered card when terminal is wide enough; clean borderless fallback on narrow terminals
+    if term_width >= inner_w + len(indent) + 3:
+        g = c("gray")
+        r = c("reset")
+        output.append(f"{indent}{_card_border(header_left, header_right, inner_w, '╭─', '─╮')}")
+        for line in info_lines:
+            if line == SECTION_DIVIDER:
+                output.append(f"{indent}{g}├{'─' * (inner_w + 2)}┤{r}")
+            else:
+                trimmed = truncate_visible(line, inner_w)
+                pad = " " * max(0, inner_w - visible_len(trimmed))
+                output.append(f"{indent}{g}│{r} {trimmed}{pad} {g}│{r}")
+        output.append(f"{indent}{_card_border(footer_left, ver_txt, inner_w, '╰─', '─╯')}")
+        return "\n".join(output)
+
+    max_w = max(20, term_width - len(indent) - 1)
+    output.append(f"{indent}{header_left.strip()}")
+    output.append(f"{indent}{c('gray')}{'─' * min(max_w, 36)}{c('reset')}")
+    for line in info_lines:
+        if line == SECTION_DIVIDER:
+            output.append("")
+        else:
+            output.append(f"{indent}{truncate_visible(line, max_w)}")
+    if bar:
+        output.append("")
+        output.append(f"{indent}{bar}")
+    return "\n".join(output)
+
 
 # ================= OUTPUT MODES =================
 
-def show_default():
-    print(row("OS:", os_name()))
-    print(row("Kernel:", platform.release()))
-    print(row("Host:", platform.node()))
-
-    pkgs = packages()
-    if pkgs:
-        print(row("Packages:", pkgs))
-
-    print(row("Desktop:", desktop()))
-    print(row("CPU:", cpu()))
-
-    for i, gpu in enumerate(gpus(), 1):
-        print(row("GPU:" if i == 1 else f"GPU {i}:", gpu))
-
-    print(row("Memory:", memory()))
-    
-    dsk = disk_usage()
-    if dsk:
-        print(row("Disk:", dsk))
-        
-    bat = battery()
-    if bat:
-        print(row("Battery:", bat))
-
-    print(row("Uptime:", uptime()))
-    print(row("Shell:", os.environ.get("SHELL", "unknown")))
-    print(row("Terminal:", terminal()))
-    print(row("User:", os.environ.get("USER", "unknown")))
 
 def show_json():
+    _, mem_raw = memory_info()
+    _, dsk_raw = disk_info()
+    _, bat_raw = battery_info()
     data = {
         "os": os_name(),
         "kernel": platform.release(),
-        "host": platform.node(),
+        "host": host_model(),
         "packages": packages(),
         "desktop": desktop(),
         "cpu": cpu(),
         "gpus": gpus(),
-        "memory": memory(),
-        "disk": disk_usage(),
-        "battery": battery(),
+        "memory": mem_raw,
+        "disk": dsk_raw,
+        "battery": bat_raw,
         "uptime": uptime(),
         "shell": os.environ.get("SHELL"),
         "terminal": terminal(),
         "user": os.environ.get("USER"),
     }
-    
-    
-    if NETWORK:
+    if OPTS["network"]:
         data["network"] = {
             "interface": interface(),
             "local_ip": local_ip(),
@@ -317,90 +880,65 @@ def show_json():
             "dns": dns_servers(),
             "external_ip": external_ip(),
         }
-         
     print(json.dumps(data, indent=2))
 
-def show_network():
-    iface = interface()
-    print(row("Interface:", iface or "unknown"))
-
-    if iface:
-        if mac_address(iface):
-            print(row("MAC:", mac_address(iface)))
-        if link_state(iface):
-            print(row("Link:", link_state(iface)))
-
-    if local_ip():
-        print(row("Local IP:", local_ip()))
-    if gateway():
-        print(row("Gateway:", gateway()))
-    if dns_servers():
-        print(row("DNS:", dns_servers()))
-    if external_ip():
-        print(row("External IP:", external_ip()))
-
-def show_full():
-    show_default()
-    print()
-
-    print(row("Arch:", platform.machine()))
-    if init_system():
-        print(row("Init:", init_system()))
-    if cpu_cores():
-        print(row("CPU Cores:", cpu_cores()))
-    if session_type():
-        print(row("Session:", session_type()))
-    if wsl():
-        print(row("Environment:", wsl()))
-
-    for i, gpu in enumerate(gpus_full(), 1):
-        print(row("GPU Driver:" if i == 1 else f"GPU {i} Driver:", gpu))
-
-    print()
-    show_network()
 
 def show_compact():
-    """
-    Compact mode: user@host | OS | Kernel | Uptime | Mem: Used/Total
-    """
     user = os.environ.get("USER", "unknown")
     host = platform.node()
-    os_ = os_name()
-    kern = platform.release()
-    up = uptime().replace("h ", "h ").replace("m", "m")
-    
-    mem = memory().replace("MB", "")
-    
+    _, mem_raw = memory_info()
     parts = [
-        f"\033[36m{user}@{host}\033[0m",
-        os_,
-        f"Kernel {kern}",
-        f"Up {up}",
-        f"Mem {mem}MB"
+        f"{c('bold')}{c('bcyan')}{user}@{host}{c('reset')}",
+        os_name(),
+        f"Kernel {platform.release()}",
+        f"Up {uptime()}",
+        f"Mem {mem_raw}",
     ]
-    
     print(" | ".join(parts))
 
-# ================= MAIN =================
+
+def show_help():
+    print(
+        "fetchx — fast, dependency-free system snapshot tool\n\n"
+        "Usage:\n"
+        "  fetchx              Display system snapshot with logo\n"
+        "  fetchx --full       Extended system, driver, and network details\n"
+        "  fetchx --network    Network details only\n"
+        "  fetchx --compact    Single-line output for status bars\n"
+        "  fetchx --json       Machine-readable JSON output\n"
+        "  fetchx --no-logo    Hide the ASCII logo\n"
+        "  fetchx --no-color   Disable ANSI colors\n"
+        "  fetchx --help, -h   Show this help message\n"
+        "  fetchx --version    Show version"
+    )
+
 
 def main():
-    CYAN = "\033[36m"
-    RESET = "\033[0m"
-    if not JSON_OUTPUT and not COMPACT:
-        print(f"{CYAN}{ASCII_LOGO}{RESET}")
-
-
-
-    if JSON_OUTPUT:
+    if OPTS["help"]:
+        show_help()
+        return
+    if OPTS["version"]:
+        print(f"fetchx {VERSION}")
+        return
+    if OPTS["json"]:
         show_json()
-    elif COMPACT:
+        return
+    if OPTS["compact"]:
         show_compact()
-    elif NETWORK:
-        show_network()
-    elif FULL:
-        show_full()
+        return
+
+    if OPTS["network"]:
+        info_lines = collect_network_rows()
+    elif OPTS["full"]:
+        info_lines = collect_full_rows()
     else:
-        show_default()
+        info_lines = collect_default_rows()
+
+    logo_lines = [] if OPTS["no_logo"] else render_logo()
+    print()
+    print(render_layout(logo_lines, info_lines))
+    print()
+
 
 if __name__ == "__main__":
     main()

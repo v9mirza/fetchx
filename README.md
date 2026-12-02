@@ -18,29 +18,28 @@ It shows a clean, high-contrast snapshot of your system the moment your terminal
 ## 🖼️ Preview
 
 ```text
-███████╗███████╗████████╗ ██████╗██╗  ██╗██╗  ██╗
-██╔════╝██╔════╝╚══██╔══╝██╔════╝██║  ██║╚██╗██╔╝
-█████╗  █████╗     ██║   ██║     ███████║ ╚███╔╝
-██╔══╝  ██╔══╝     ██║   ██║     ██╔══██║ ██╔██╗
-██║     ███████╗   ██║   ╚██████╗██║  ██║██╔╝ ██╗
-╚═╝     ╚══════╝   ╚═╝    ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝
+   ███████╗███████╗████████╗ ██████╗██╗  ██╗██╗  ██╗
+   ██╔════╝██╔════╝╚══██╔══╝██╔════╝██║  ██║╚██╗██╔╝
+   █████╗  █████╗     ██║   ██║     ███████║ ╚███╔╝
+   ██╔══╝  ██╔══╝     ██║   ██║     ██╔══██║ ██╔██╗
+   ██║     ███████╗   ██║   ╚██████╗██║  ██║██╔╝ ██╗
+   ╚═╝     ╚══════╝   ╚═╝    ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝
 
-
-OS:        Arch Linux x86_64
-Kernel:    6.12.10-arch1-1
-Host:      acer
-Packages:  1243 (pacman)
-Desktop:   Hyprland
-CPU:       AMD Ryzen 9 7950X
-GPU:       NVIDIA GeForce RTX 4090
-Memory:    4.2GB / 32.0GB
-Disk:      205GB / 2.0TB (10%)
-Battery:   100% (Full)
-Uptime:    2d 4h 12m
-Shell:     /bin/zsh
-Terminal:  kitty
-User:      mirza
-
+   ╭─ ❖ neo@thinkpad ────────────────────── up 1h 37m ─╮
+   │ OS        │ Omarchy x86_64                        │
+   │ KERNEL    │ Linux 7.2.15-4-omarchy                │
+   │ HOST      │ ThinkPad T480                         │
+   │ PACKAGES  │ 1083 (pacman)                         │
+   │ DE / WM   │ Hyprland (Wayland)                    │
+   │ SHELL     │ bash                                  │
+   │ TERMINAL  │ ghostty                               │
+   ├───────────────────────────────────────────────────┤
+   │ CPU       │ Intel Core i5-8350U (8) @ 3.60 GHz    │
+   │ GPU       │ Intel UHD Graphics 620                │
+   │ MEMORY    │ 4.31 GiB / 7.62 GiB  ━━━━──── 56%     │
+   │ DISK      │ 50.7 GiB / 95.6 GiB  ━━━━──── 53%     │
+   │ BATTERY   │ 100% (Full)          ━━━━━━━━         │
+   ╰─ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ◆ ────────────────── fetchx 0.3.0 ─╯
 ```
 
 ---
@@ -49,11 +48,13 @@ User:      mirza
 
 | Command | Description |
 | --- | --- |
-| `fetchx` | **Default**: Displays essential system snapshot. |
-| `fetchx --full` | **Full Mode**: Extended details (Arch, Init, etc.). |
+| `fetchx` | **Default**: Displays system snapshot with signature logo. |
+| `fetchx --full` | **Full Mode**: Extended details (Arch, Init, Drivers, Network). |
 | `fetchx --network` | **Network Mode**: IP, MAC, Gateway, and DNS details. |
 | `fetchx --compact` | **Compact Mode**: Single-line output for status bars. |
 | `fetchx --json` | **JSON Output**: Machine-readable format for scripts. |
+| `fetchx --no-logo` | **Text Only**: Hide the ASCII logo. |
+| `fetchx --no-color` | **Plain Output**: Disable ANSI colors (also respects `NO_COLOR`). |
 | `fetchx --help` | **Help**: Displays all available flags and usage. |
 | `fetchx --version` | **Version**: Shows current installed version. |
 
@@ -111,7 +112,7 @@ fi
 * [x] Hardware Metrics (Disk Usage, Battery).
 * [x] Performance Optimization (Fast package counting).
 * [x] Compact Mode (`--compact`).
-* [ ] Side-by-side layout for ultra-wide terminals.
+* [x] Side-by-side layout for modern terminals.
 * [ ] Native Packages via `.deb` and AUR.
 
 ---
